@@ -208,3 +208,7 @@ __marimo__/
 
 # Backend
 output/
+models/
+
+.DS_Store
+./*/DS_Store

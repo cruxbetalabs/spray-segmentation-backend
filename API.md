@@ -4,7 +4,10 @@ This document describes the Flask API implemented in `app.py`.
 
 ## Overview
 
-The service exposes a small HTTP API for point-based image segmentation using SAM2.
+The service exposes a small HTTP API for:
+
+- point-based image segmentation using SAM2
+- path-based mask filtering using a Detectron2 baseline
 
 - Base URL: `http://localhost:5005`
 - Default port: `5005`
@@ -14,9 +17,10 @@ The service exposes a small HTTP API for point-based image segmentation using SA
 
 ## Runtime Notes
 
-- The model is loaded lazily on the first segmentation request.
-- The predictor is kept in a global variable after initialization.
-- Device selection is automatic inside the app: `cuda` if available, otherwise `mps`, otherwise `cpu`.
+- Models are loaded lazily on the first request for each mode.
+- Each predictor is kept in a global variable after initialization.
+- Point mode uses device auto-selection: `cuda` if available, otherwise `mps`, otherwise `cpu`.
+- Path-filter mode uses `cuda` if available, otherwise `cpu`.
 - Request timeout is 60 seconds.
 - Uploaded files and generated artifacts are stored under `output/<timestamp>/`.
 
@@ -52,11 +56,15 @@ Example response:
     },
     "POST /api/segment": {
       "accepts": "multipart/form-data with 'image' field",
-      "description": "Segment object at a given point in an image",
-      "query_params": {
+      "description": "Segment by point prompt or filter baseline masks by client paths",
+      "params": {
+        "mode": "optional string: 'point' (default) or 'path_filter'",
         "visualize": "bool (true/false, default true) - create visualization images",
-        "x": "float (required) - X coordinate of the point",
-        "y": "float (required) - Y coordinate of the point"
+        "x": "float (required when mode=point) - X coordinate of the point",
+        "y": "float (required when mode=point) - Y coordinate of the point",
+        "paths": "JSON array of polyline paths (required when mode=path_filter)",
+        "path_thickness": "optional integer when mode=path_filter",
+        "device": "optional inference device override"
       },
       "returns": "JSON with segmentation masks and polygon data"
     }
@@ -82,6 +90,11 @@ Example response:
   "checkpoint": "./sam/checkpoints/sam2.1_hiera_large.pt",
   "model": "SAM2 (Segment Anything Model 2)",
   "model_loaded": false,
+  "path_filter_annotations": "/absolute/path/to/models/instances_train.json",
+  "path_filter_checkpoint": "/absolute/path/to/models/baseline_20260407.pth",
+  "path_filter_device": "cpu",
+  "path_filter_model_loaded": false,
+  "path_filter_num_classes": 2,
   "status": "healthy",
   "timestamp": "2026-03-11T12:34:56.123456"
 }
@@ -91,10 +104,12 @@ Example response:
 
 - `model_loaded` is `true` only after the first successful segmentation request initializes the predictor.
 - `checkpoint` is the configured checkpoint path, not a validation result.
+- `path_filter_model_loaded` is `true` only after the first successful `mode=path_filter` request initializes the Detectron2 predictor.
+- `path_filter_annotations` points to the local COCO annotations file used to recover the fine-tuned model's class count.
 
 ### `POST /api/segment`
 
-Segments the object located at the provided point in the uploaded image.
+Segments the uploaded image using one of two prompt modes.
 
 #### Request
 
@@ -104,11 +119,21 @@ Form fields:
 
 - `image`: required image file upload
 
-Query parameters:
+Parameters:
+
+- `mode`: optional string, defaults to `point`
+- `visualize`: optional boolean-like string, defaults to `true`
+- `device`: optional string device override
+
+Point mode parameters:
 
 - `x`: required float, horizontal coordinate in image pixel space
 - `y`: required float, vertical coordinate in image pixel space
-- `visualize`: optional boolean-like string, defaults to `true`
+
+Path-filter mode parameters:
+
+- `paths`: required JSON array of paths, where each path is an array of `[x, y]` pairs
+- `path_thickness`: optional integer, defaults to `12`
 
 Accepted `visualize` truthy values:
 
@@ -118,17 +143,26 @@ Accepted `visualize` truthy values:
 
 Any other value is treated as `false`.
 
-#### Coordinate Rules
+#### Point Mode Rules
 
 - Coordinates are validated against the image bounds after the image is loaded.
 - Valid range is `0 <= x < image_width` and `0 <= y < image_height`.
 - Coordinates are parsed as floats.
 
+#### Path-Filter Rules
+
+- `paths` must be a non-empty JSON array.
+- Each path must contain at least two `[x, y]` points.
+- Each path point is validated against image bounds after the image is loaded.
+- Path vertices are rasterized into an image-space mask using `path_thickness`.
+
 #### Processing Behavior
 
-- The service generates up to three masks because `multimask_output=True` is enabled.
+- In `mode=point`, the service generates up to three SAM2 masks because `multimask_output=True` is enabled.
+- In `mode=path_filter`, the service runs Detectron2 instance segmentation once, then keeps only predicted masks that intersect one or more client paths.
 - Returned masks are sorted by descending confidence score.
-- The best mask is used for the main visualization image when visualization is enabled.
+- When visualization is enabled, the service saves overlay images for up to the top three masks by confidence.
+- The best mask still uses the legacy main visualization filename for compatibility.
 - A JSON result file is always written to disk as `segmentation_result.json`.
 
 #### Success Response
@@ -151,6 +185,11 @@ Example response:
     "original_filename": "image.jpg",
     "saved_to": "output/20260311_120746_532",
     "timestamp": "20260311_120746_532",
+    "top_visualization_filenames": [
+      "image_segmented.jpg",
+      "image_segmented_top_2.jpg",
+      "image_segmented_top_3.jpg"
+    ],
     "visualization_filename": "image_segmented.jpg"
   },
   "masks": [
@@ -176,7 +215,8 @@ Example response:
         [376.0, 319.0],
         [246.0, 310.0]
       ],
-      "score": 0.987
+      "score": 0.987,
+      "visualization_filename": "image_segmented.jpg"
     }
   ],
   "point": {
@@ -194,7 +234,9 @@ Example response:
 
 Top-level response fields:
 
-- `point`: echoed input point
+- `point`: echoed input point in `mode=point`
+- `paths`: echoed input paths in `mode=path_filter`
+- `path_thickness`: echoed path thickness in `mode=path_filter`
 - `masks`: array of mask results sorted by score descending
 - `summary`: aggregate information about the prediction
 - `metadata`: output file metadata added by the route handler
@@ -211,6 +253,7 @@ Each item in `masks`:
 - `bbox`: bounding box and derived values
 - `polygon`: simplified contour as an array of `[x, y]` pairs
 - `image_dimensions`: original image width and height
+- `visualization_filename`: present only when `visualize=true` and the mask is among the top three saved visualizations
 
 `bbox` object:
 
@@ -233,7 +276,9 @@ Each item in `masks`:
 - `timestamp`: output directory timestamp in `YYYYMMDD_HHMMSS_mmm` format
 - `original_filename`: sanitized uploaded filename
 - `saved_to`: output directory path on disk
+- `mode`: the segmentation mode used for the request
 - `visualization_filename`: present only when `visualize=true` and a best mask exists
+- `top_visualization_filenames`: present only when `visualize=true` and contains up to three saved overlay images sorted by score descending
 - `debug_polygon_filename`: present only when `visualize=true` and a best mask exists
 
 #### Generated Files
@@ -245,6 +290,8 @@ Files that may be created:
 - Original uploaded image
 - `segmentation_result.json`
 - `<original-name>_segmented.jpg` if visualization is enabled
+- `<original-name>_segmented_top_2.jpg` if visualization is enabled and a second valid mask exists
+- `<original-name>_segmented_top_3.jpg` if visualization is enabled and a third valid mask exists
 - `<original-name>_debug_polygons.jpg` if visualization is enabled
 
 ## Error Responses
@@ -269,6 +316,8 @@ Possible causes:
 - Missing `x` or `y`
 - Non-numeric `x` or `y`
 - Coordinates outside image bounds
+- Missing or invalid `paths`
+- Invalid `path_thickness`
 
 Examples:
 
@@ -296,6 +345,12 @@ Examples:
 }
 ```
 
+```json
+{
+  "error": "'paths' is required when mode=path_filter (JSON array of paths)"
+}
+```
+
 ### `408 Request Timeout`
 
 Returned when processing exceeds the configured 60 second timeout.
@@ -313,6 +368,8 @@ Example:
 Possible causes:
 
 - SAM2 checkpoint file missing
+- Detectron2 checkpoint file missing
+- Detectron2 is not installed for `mode=path_filter`
 - Unexpected runtime failure during image processing or model inference
 
 Checkpoint example:
@@ -320,7 +377,7 @@ Checkpoint example:
 ```json
 {
   "details": "[Errno 2] No such file or directory: './sam/checkpoints/sam2.1_hiera_large.pt'",
-  "error": "Model checkpoint not found. Please ensure SAM2 checkpoint exists."
+  "error": "Model checkpoint not found."
 }
 ```
 
@@ -354,10 +411,20 @@ curl -X POST "http://localhost:5005/api/segment?x=512&y=384" \
   -F "image=@/absolute/path/to/photo.heic"
 ```
 
+### Path-Filter Segment
+
+```bash
+curl -X POST "http://localhost:5005/api/segment?mode=path_filter&visualize=true" \
+  -F 'paths=[[[120,180],[160,210],[220,260]],[[400,120],[430,150]]]' \
+  -F "path_thickness=12" \
+  -F "image=@/absolute/path/to/photo.jpg"
+```
+
 ## Implementation Notes
 
 - Polygon data is extracted from the largest external contour in each mask.
 - Polygon simplification uses OpenCV `approxPolyDP` with epsilon set to `0.5%` of contour perimeter.
 - Bounding box coordinates are derived from non-zero mask pixels.
-- The current implementation does not expose model selection, device overrides, batch requests, or multi-point prompts through the API.
+- Point mode and path-filter mode intentionally share the same mask serialization shape.
+- Path-filter mode uses the local `models/instances_train.json` COCO annotations file to recover the fine-tuned Detectron2 class count.
 - Authentication, API keys, rate limiting, and multi-point prompt support are listed as future work in the source file but are not implemented.

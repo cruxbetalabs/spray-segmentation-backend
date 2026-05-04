@@ -3,7 +3,7 @@
 Flask REST API for SAM2 Image Segmentation
 
 Provides a REST API endpoint for segmenting objects in images using SAM2
-or a Detectron2 path-filter baseline.
+or Detectron2-based path and color filtering.
 Designed for iOS client integration using multipart/form-data.
 
 Endpoint: POST /api/segment
@@ -34,6 +34,17 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from sam2.build_sam import build_sam2
 from sam2.sam2_image_predictor import SAM2ImagePredictor
 
+from app.color_filter import (
+    DEFAULT_COLOR_FILTER_SETTINGS,
+    ColorFilterSettings,
+    classify_detectron_masks,
+    default_palette_payload,
+    normalize_palette_entries,
+    preprocess_color_image,
+    resolve_selected_color,
+    validate_color_filter_settings,
+)
+
 
 app = Flask(__name__)
 
@@ -62,6 +73,12 @@ PATH_FILTER_MODEL_CONFIG = (
     / "COCO-InstanceSegmentation"
     / "mask_rcnn_R_50_FPN_3x.yaml"
 ).resolve()
+COLOR_FILTER_CHECKPOINT_CANDIDATES = (
+    (REPO_ROOT / "models" / "baseline_20260407_v2.pth").resolve(),
+    PATH_FILTER_CHECKPOINT,
+)
+COLOR_FILTER_ANNOTATIONS = PATH_FILTER_ANNOTATIONS
+COLOR_FILTER_MODEL_CONFIG = PATH_FILTER_MODEL_CONFIG
 DEFAULT_PATH_THICKNESS = 12
 REQUEST_TIMEOUT = 60  # 1 minute in seconds
 MAX_DEBUG_VISUALIZATIONS = 3
@@ -69,6 +86,7 @@ MAX_DEBUG_VISUALIZATIONS = 3
 # Global predictors (initialized on first request to save startup time)
 predictor = None
 path_filter_predictor = None
+color_filter_predictor = None
 path_filter_categories = None
 
 
@@ -87,7 +105,7 @@ def get_inference_device(device=None):
 
 
 def get_path_filter_inference_device(device=None):
-    """Resolve the device used for Detectron2 path filtering."""
+    """Resolve the device used for Detectron2-backed modes."""
     if device is None or str(device).lower() == "auto":
         return "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -96,7 +114,7 @@ def get_path_filter_inference_device(device=None):
         raise ValueError("CUDA was requested but is not available on this machine.")
     if normalized not in {"cpu", "cuda"}:
         raise ValueError(
-            "Path-filter mode supports only 'cpu', 'cuda', or 'auto' devices."
+            "Detectron-based modes support only 'cpu', 'cuda', or 'auto' devices."
         )
     return normalized
 
@@ -130,8 +148,10 @@ def parse_bool_param(value, default=False):
 def parse_segment_mode():
     """Parse the requested segmentation mode."""
     mode = str(get_request_value("mode", "point")).strip().lower()
-    if mode not in {"point", "path_filter"}:
-        raise ValueError("Unsupported mode. Expected 'point' or 'path_filter'.")
+    if mode not in {"point", "path_filter", "color_filter"}:
+        raise ValueError(
+            "Unsupported mode. Expected 'point', 'path_filter', or 'color_filter'."
+        )
     return mode
 
 
@@ -215,6 +235,25 @@ def parse_path_thickness():
     return thickness
 
 
+def parse_color_filter_color():
+    """Parse the requested target color for color-filter mode."""
+    return str(get_request_value("color", "")).strip()
+
+
+def parse_color_filter_palette():
+    """Parse an optional custom palette for color-filter mode."""
+    raw_palette = get_request_value("palette")
+    if raw_palette is None or str(raw_palette).strip() == "":
+        return default_palette_payload()
+
+    try:
+        parsed_palette = json.loads(raw_palette)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid 'palette' JSON: {exc.msg}") from exc
+
+    return normalize_palette_entries(parsed_palette)
+
+
 def load_path_filter_categories():
     """Load COCO categories for the fine-tuned Detectron2 path-filter model."""
     global path_filter_categories
@@ -237,6 +276,14 @@ def load_path_filter_categories():
         )
 
     return path_filter_categories
+
+
+def default_color_filter_checkpoint_path():
+    """Resolve the default checkpoint path for color-filter mode."""
+    for candidate in COLOR_FILTER_CHECKPOINT_CANDIDATES:
+        if candidate.exists():
+            return candidate
+    return COLOR_FILTER_CHECKPOINT_CANDIDATES[0]
 
 
 def init_predictor(device=None):
@@ -312,6 +359,59 @@ def init_path_filter_predictor(device=None):
         path_filter_predictor = DefaultPredictor(cfg)
 
     return path_filter_predictor
+
+
+def init_color_filter_predictor(device=None):
+    """
+    Initialize the Detectron2 baseline predictor used for color filtering.
+
+    Args:
+        device: Device to run inference on. If None, auto-selects cpu/cuda.
+
+    Returns:
+        DefaultPredictor: Initialized Detectron2 predictor
+    """
+    global color_filter_predictor
+
+    if color_filter_predictor is None:
+        checkpoint_path = default_color_filter_checkpoint_path()
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(
+                f"Detectron2 checkpoint not found: {checkpoint_path}"
+            )
+
+        categories = load_path_filter_categories()
+        if not COLOR_FILTER_MODEL_CONFIG.exists():
+            raise FileNotFoundError(
+                f"Detectron2 config not found: {COLOR_FILTER_MODEL_CONFIG}"
+            )
+
+        try:
+            from detectron2.config import get_cfg
+            from detectron2.engine import DefaultPredictor
+        except ImportError as exc:
+            raise RuntimeError(
+                "Detectron2 import failed while initializing mode=color_filter. "
+                f"python={sys.executable}; import_error={exc.__class__.__name__}: {exc}"
+            ) from exc
+
+        device = get_path_filter_inference_device(device)
+        print(f"[Init] Loading Detectron2 color-filter model on device: {device}")
+
+        cfg = get_cfg()
+        cfg.merge_from_file(str(COLOR_FILTER_MODEL_CONFIG))
+        cfg.MODEL.WEIGHTS = str(checkpoint_path)
+        cfg.MODEL.DEVICE = device
+        cfg.MODEL.ROI_HEADS.NUM_CLASSES = len(categories)
+        cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = DEFAULT_COLOR_FILTER_SETTINGS.score_thresh
+        cfg.TEST.DETECTIONS_PER_IMAGE = (
+            DEFAULT_COLOR_FILTER_SETTINGS.detections_per_image
+        )
+        cfg.INPUT.MIN_SIZE_TEST = DEFAULT_COLOR_FILTER_SETTINGS.min_size_test
+        cfg.INPUT.MAX_SIZE_TEST = DEFAULT_COLOR_FILTER_SETTINGS.max_size_test
+        color_filter_predictor = DefaultPredictor(cfg)
+
+    return color_filter_predictor
 
 
 def load_image_for_segmentation(image_path):
@@ -780,6 +880,160 @@ def process_path_filter_image(image_path, paths, path_thickness, device=None):
     return result, ranked_masks, image
 
 
+def process_color_filter_image(
+    image_path,
+    selected_color,
+    palette,
+    device=None,
+    settings: ColorFilterSettings = DEFAULT_COLOR_FILTER_SETTINGS,
+):
+    """
+    Process an image with the Detectron2 baseline and keep only masks whose
+    classified route color matches the requested target color.
+
+    Args:
+        image_path: Path to the image file
+        selected_color: Requested color name
+        palette: Route-color palette to classify against
+        device: Device to run inference on (None for auto-detection)
+        settings: Color preprocessing and classification settings
+
+    Returns:
+        tuple: (result dict, ranked_masks, image) - Filtered segmentation results,
+        matching masks sorted by segmentation score, and original image in RGB
+    """
+    validate_color_filter_settings(settings)
+    normalized_palette = normalize_palette_entries(palette)
+    normalized_color = resolve_selected_color(selected_color, normalized_palette)
+
+    timings = {}
+    total_start = perf_counter()
+
+    load_start = perf_counter()
+    image = load_image_for_segmentation(image_path)
+    timings["image_load_ms"] = round((perf_counter() - load_start) * 1000, 2)
+
+    image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+    preprocess_start = perf_counter()
+    preprocessed_color_bgr = preprocess_color_image(image_bgr, settings)
+    timings["color_preprocess_ms"] = round(
+        (perf_counter() - preprocess_start) * 1000, 2
+    )
+
+    device = get_path_filter_inference_device(device)
+    print(f"[Color Filter Request] Inference device: {device}")
+
+    predictor_init_start = perf_counter()
+    pred = init_color_filter_predictor(device)
+    timings["predictor_init_ms"] = round(
+        (perf_counter() - predictor_init_start) * 1000, 2
+    )
+
+    predict_start = perf_counter()
+    outputs = pred(image_bgr)
+    timings["predict_ms"] = round((perf_counter() - predict_start) * 1000, 2)
+
+    instances = outputs["instances"].to("cpu")
+    total_detected_instances = 0
+    matching_detections = []
+
+    classify_start = perf_counter()
+    if instances.has("pred_masks"):
+        pred_masks = instances.pred_masks.numpy()
+        total_detected_instances = int(len(pred_masks))
+        pred_scores = (
+            instances.scores.numpy()
+            if instances.has("scores")
+            else np.ones(total_detected_instances, dtype=np.float32)
+        )
+        pred_classes = (
+            instances.pred_classes.numpy()
+            if instances.has("pred_classes")
+            else np.zeros(total_detected_instances, dtype=np.int64)
+        )
+        pred_boxes = instances.pred_boxes.tensor.numpy()
+        class_names = load_path_filter_categories()
+        detections = classify_detectron_masks(
+            image_bgr=image_bgr,
+            color_image_bgr=preprocessed_color_bgr,
+            pred_masks=pred_masks,
+            pred_boxes=pred_boxes,
+            pred_scores=pred_scores,
+            pred_classes=pred_classes,
+            class_names=[category["name"] for category in class_names],
+            palette=normalized_palette,
+            settings=settings,
+        )
+        matching_detections = [
+            detection
+            for detection in detections
+            if detection.predicted_color == normalized_color
+        ]
+        matching_detections.sort(
+            key=lambda detection: detection.segmentation_score, reverse=True
+        )
+    timings["color_classify_ms"] = round(
+        (perf_counter() - classify_start) * 1000, 2
+    )
+
+    mask_extract_start = perf_counter()
+    masks_data = []
+    ranked_masks = []
+    for detection in matching_detections:
+        mask_data = extract_mask_data(
+            detection.full_mask,
+            detection.segmentation_score,
+            image.shape[:2],
+        )
+        if not mask_data:
+            continue
+
+        mask_data.update(
+            {
+                "segmentation_label": detection.segmentation_label,
+                "predicted_color": detection.predicted_color,
+                "predicted_color_rgb": [
+                    int(value) for value in detection.predicted_color_rgb
+                ],
+                "predicted_color_confidence": float(
+                    detection.predicted_color_confidence
+                ),
+                "representative_rgb": detection.representative_rgb,
+                "representative_lab": detection.representative_lab,
+                "color_probabilities": detection.color_probabilities,
+                "delta_e": detection.delta_e,
+                "top_color_candidates": detection.top_color_candidates,
+                "sampled_pixels": int(detection.sampled_pixels),
+                "valid_pixels": int(detection.valid_pixels),
+            }
+        )
+        masks_data.append(mask_data)
+        ranked_masks.append(detection.full_mask)
+
+    timings["mask_extract_ms"] = round((perf_counter() - mask_extract_start) * 1000, 2)
+    timings["total_process_ms"] = round((perf_counter() - total_start) * 1000, 2)
+
+    result = {
+        "selected_color": normalized_color,
+        "palette": normalized_palette,
+        "masks": masks_data,
+        "summary": {
+            "total_masks": len(masks_data),
+            "total_matching_masks": len(masks_data),
+            "total_detected_instances": total_detected_instances,
+            "best_score": float(masks_data[0]["score"]) if masks_data else 0.0,
+        },
+        "performance": {
+            "device": device,
+            "timings_ms": timings,
+        },
+        "color_filter_settings": settings.to_dict(),
+    }
+
+    return result, ranked_masks, image
+
+
 @app.route("/api/segment", methods=["POST"])
 def segment_object():
     """
@@ -787,9 +1041,10 @@ def segment_object():
 
     Accepts multipart/form-data with an image file.
     Request parameters:
-        - mode: "point" (default) or "path_filter"
+        - mode: "point" (default), "path_filter", or "color_filter"
         - point mode: x, y
         - path_filter mode: paths (JSON array), optional path_thickness
+        - color_filter mode: color, optional palette
         - visualize: bool (default true) - whether to create visualization images
 
     Returns:
@@ -847,13 +1102,22 @@ def segment_object():
             result, ranked_masks, image = process_image(
                 image_path, x, y, device=requested_device
             )
-        else:
+        elif mode == "path_filter":
             paths = parse_paths_prompt()
             path_thickness = parse_path_thickness()
             result, ranked_masks, image = process_path_filter_image(
                 image_path,
                 paths,
                 path_thickness,
+                device=requested_device,
+            )
+        else:
+            selected_color = parse_color_filter_color()
+            palette = parse_color_filter_palette()
+            result, ranked_masks, image = process_color_filter_image(
+                image_path,
+                selected_color,
+                palette,
                 device=requested_device,
             )
 
@@ -1083,6 +1347,7 @@ def health_check():
                 "status": "healthy",
                 "model_loaded": predictor is not None,
                 "path_filter_model_loaded": path_filter_predictor is not None,
+                "color_filter_model_loaded": color_filter_predictor is not None,
                 "timestamp": datetime.now().isoformat(),
                 "model": "SAM2 (Segment Anything Model 2)",
                 "checkpoint": CHECKPOINT,
@@ -1091,6 +1356,9 @@ def health_check():
                 "path_filter_annotations": str(PATH_FILTER_ANNOTATIONS),
                 "path_filter_num_classes": path_filter_num_classes,
                 "path_filter_device": get_path_filter_inference_device(),
+                "color_filter_checkpoint": str(default_color_filter_checkpoint_path()),
+                "color_filter_annotations": str(COLOR_FILTER_ANNOTATIONS),
+                "color_filter_device": get_path_filter_inference_device(),
             }
         ),
         200,
@@ -1108,14 +1376,16 @@ def index():
                 "model": "SAM2 (Segment Anything Model 2)",
                 "endpoints": {
                     "POST /api/segment": {
-                        "description": "Segment by point prompt or filter baseline masks by client paths",
+                        "description": "Segment by point prompt, filter baseline masks by client paths, or filter baseline masks by hold color",
                         "accepts": "multipart/form-data with 'image' field",
                         "params": {
-                            "mode": "optional string: 'point' (default) or 'path_filter'",
+                            "mode": "optional string: 'point' (default), 'path_filter', or 'color_filter'",
                             "x": "float (required when mode=point) - X coordinate of the point",
                             "y": "float (required when mode=point) - Y coordinate of the point",
                             "paths": "JSON array of polyline paths (required when mode=path_filter)",
                             "path_thickness": f"optional integer when mode=path_filter (default {DEFAULT_PATH_THICKNESS})",
+                            "color": "string (required when mode=color_filter) - requested hold color",
+                            "palette": "optional JSON array of {name, rgb} entries when mode=color_filter",
                             "visualize": "bool (true/false, default true) - create visualization images",
                             "device": "optional inference device override",
                         },
@@ -1146,6 +1416,9 @@ def main():
     print(f"Path-filter checkpoint: {PATH_FILTER_CHECKPOINT}")
     print(f"Path-filter annotations: {PATH_FILTER_ANNOTATIONS}")
     print(f"Path-filter device: {get_path_filter_inference_device()}")
+    print(f"Color-filter checkpoint: {default_color_filter_checkpoint_path()}")
+    print(f"Color-filter annotations: {COLOR_FILTER_ANNOTATIONS}")
+    print(f"Color-filter device: {get_path_filter_inference_device()}")
 
     # Check if model checkpoint exists
     if not Path(CHECKPOINT).exists():

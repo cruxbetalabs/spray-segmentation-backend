@@ -8,6 +8,7 @@ The service exposes a small HTTP API for:
 
 - point-based image segmentation using SAM2
 - path-based mask filtering using a Detectron2 baseline
+- color-based mask filtering using a Detectron2 baseline plus post-process hold color classification
 
 - Base URL: `http://localhost:5005`
 - Default port: `5005`
@@ -21,6 +22,8 @@ The service exposes a small HTTP API for:
 - Each predictor is kept in a global variable after initialization.
 - Point mode uses device auto-selection: `cuda` if available, otherwise `mps`, otherwise `cpu`.
 - Path-filter mode uses `cuda` if available, otherwise `cpu`.
+- Color-filter mode uses `cuda` if available, otherwise `cpu`.
+- Color-filter mode applies fixed image preprocessing defaults before per-mask color classification.
 - Request timeout is 60 seconds.
 - Uploaded files and generated artifacts are stored under `output/<timestamp>/`.
 
@@ -56,14 +59,16 @@ Example response:
     },
     "POST /api/segment": {
       "accepts": "multipart/form-data with 'image' field",
-      "description": "Segment by point prompt or filter baseline masks by client paths",
+      "description": "Segment by point prompt, filter baseline masks by client paths, or filter baseline masks by hold color",
       "params": {
-        "mode": "optional string: 'point' (default) or 'path_filter'",
+        "mode": "optional string: 'point' (default), 'path_filter', or 'color_filter'",
         "visualize": "bool (true/false, default true) - create visualization images",
         "x": "float (required when mode=point) - X coordinate of the point",
         "y": "float (required when mode=point) - Y coordinate of the point",
         "paths": "JSON array of polyline paths (required when mode=path_filter)",
         "path_thickness": "optional integer when mode=path_filter",
+        "color": "string (required when mode=color_filter) - requested hold color",
+        "palette": "optional JSON array of {name, rgb} entries when mode=color_filter",
         "device": "optional inference device override"
       },
       "returns": "JSON with segmentation masks and polygon data"
@@ -90,6 +95,10 @@ Example response:
   "checkpoint": "./sam/checkpoints/sam2.1_hiera_large.pt",
   "model": "SAM2 (Segment Anything Model 2)",
   "model_loaded": false,
+  "color_filter_annotations": "/absolute/path/to/models/instances_train.json",
+  "color_filter_checkpoint": "/absolute/path/to/models/baseline_20260407.pth",
+  "color_filter_device": "cpu",
+  "color_filter_model_loaded": false,
   "path_filter_annotations": "/absolute/path/to/models/instances_train.json",
   "path_filter_checkpoint": "/absolute/path/to/models/baseline_20260407.pth",
   "path_filter_device": "cpu",
@@ -106,10 +115,11 @@ Example response:
 - `checkpoint` is the configured checkpoint path, not a validation result.
 - `path_filter_model_loaded` is `true` only after the first successful `mode=path_filter` request initializes the Detectron2 predictor.
 - `path_filter_annotations` points to the local COCO annotations file used to recover the fine-tuned model's class count.
+- `color_filter_model_loaded` is `true` only after the first successful `mode=color_filter` request initializes the Detectron2 predictor used for hold-color filtering.
 
 ### `POST /api/segment`
 
-Segments the uploaded image using one of two prompt modes.
+Segments the uploaded image using one of three modes.
 
 #### Request
 
@@ -135,6 +145,11 @@ Path-filter mode parameters:
 - `paths`: required JSON array of paths, where each path is an array of `[x, y]` pairs
 - `path_thickness`: optional integer, defaults to `12`
 
+Color-filter mode parameters:
+
+- `color`: required string, matched case-insensitively against the active palette
+- `palette`: optional JSON array of `{ "name": string, "rgb": [r, g, b] }` entries
+
 Accepted `visualize` truthy values:
 
 - `true`
@@ -156,10 +171,18 @@ Any other value is treated as `false`.
 - Each path point is validated against image bounds after the image is loaded.
 - Path vertices are rasterized into an image-space mask using `path_thickness`.
 
+#### Color-Filter Rules
+
+- `color` is required when `mode=color_filter`.
+- `palette` defaults to the backend route-color palette if omitted.
+- Palette color names are normalized to lowercase and must be unique.
+- The service currently returns masks for a single requested color only.
+
 #### Processing Behavior
 
 - In `mode=point`, the service generates up to three SAM2 masks because `multimask_output=True` is enabled.
 - In `mode=path_filter`, the service runs Detectron2 instance segmentation once, then keeps only predicted masks that intersect one or more client paths.
+- In `mode=color_filter`, the service runs Detectron2 instance segmentation once, preprocesses the image for color analysis, classifies each predicted mask against the active palette, and keeps only masks whose predicted color matches `color`.
 - Returned masks are sorted by descending confidence score.
 - When visualization is enabled, the service saves overlay images for up to the top three masks by confidence.
 - The best mask still uses the legacy main visualization filename for compatibility.
